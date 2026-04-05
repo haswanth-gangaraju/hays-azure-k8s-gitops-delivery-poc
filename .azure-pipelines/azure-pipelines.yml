@@ -1,0 +1,99 @@
+trigger:
+  branches:
+    include:
+      - main
+      - develop
+
+pool:
+  vmImage: ubuntu-latest
+
+variables:
+  ACR_NAME: "$(ACR_NAME)"
+  AKS_CLUSTER: "$(AKS_CLUSTER)"
+  RESOURCE_GROUP: "$(RESOURCE_GROUP)"
+  IMAGE_NAME: "hays-azure-k8s-gitops-poc"
+  HELM_RELEASE: "app-release"
+  K8S_NAMESPACE: "app"
+
+stages:
+  - stage: Test
+    displayName: Test & Lint
+    jobs:
+      - job: RunTests
+        steps:
+          - task: UsePythonVersion@0
+            inputs:
+              versionSpec: "3.11"
+          - script: |
+              pip install -r requirements.txt
+              pytest tests/ -v --tb=short
+            displayName: Run unit tests
+          - script: |
+              pip install flake8
+              flake8 app/ tests/ --max-line-length=120
+            displayName: Lint
+
+  - stage: Build
+    displayName: Build & Push to ACR
+    dependsOn: Test
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - job: BuildAndPush
+        steps:
+          - task: AzureCLI@2
+            inputs:
+              azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+              scriptType: bash
+              scriptLocation: inlineScript
+              inlineScript: |
+                IMAGE_TAG=$(echo $(Build.SourceVersion) | head -c 8)
+                FULL_IMAGE="${ACR_NAME}.azurecr.io/${IMAGE_NAME}:${IMAGE_TAG}"
+                az acr build --registry ${ACR_NAME} --image ${IMAGE_NAME}:${IMAGE_TAG} ./app
+                echo "##vso[task.setvariable variable=IMAGE_TAG;isOutput=true]${IMAGE_TAG}"
+            name: BuildImage
+            displayName: Build and push to ACR
+
+  - stage: TerraformPlan
+    displayName: Terraform Plan
+    dependsOn: []
+    condition: eq(variables['Build.Reason'], 'PullRequest')
+    jobs:
+      - job: TFPlan
+        steps:
+          - task: TerraformInstaller@1
+            inputs:
+              terraformVersion: "1.6.0"
+          - script: |
+              cd terraform
+              terraform init -backend=false
+              terraform validate
+              terraform plan -input=false || true
+            displayName: Terraform validate and plan
+
+  - stage: Deploy
+    displayName: Deploy via ArgoCD
+    dependsOn: Build
+    condition: and(succeeded(), eq(variables['Build.SourceBranch'], 'refs/heads/main'))
+    jobs:
+      - deployment: DeployToAKS
+        environment: production
+        strategy:
+          runOnce:
+            deploy:
+              steps:
+                - task: AzureCLI@2
+                  inputs:
+                    azureSubscription: "$(AZURE_SERVICE_CONNECTION)"
+                    scriptType: bash
+                    scriptLocation: inlineScript
+                    inlineScript: |
+                      IMAGE_TAG=$(echo $(Build.SourceVersion) | head -c 8)
+                      # Update Helm values.yaml with new image tag
+                      sed -i "s/tag: .*/tag: ${IMAGE_TAG}/" helm/app-service/values.yaml
+                      git config user.email "pipeline@devops.ci"
+                      git config user.name "Azure DevOps Pipeline"
+                      git add helm/app-service/values.yaml
+                      git commit -m "chore: update image tag to ${IMAGE_TAG} [skip ci]"
+                      git push
+                      # ArgoCD detects git change and auto-syncs to AKS
+                  displayName: Update image tag and trigger ArgoCD sync

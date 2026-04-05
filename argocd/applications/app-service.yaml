@@ -1,0 +1,20 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: app-service
+  namespace: argocd
+spec:
+  project: default
+  source:
+    repoURL: https://github.com/haswanth-gangaraju/hays-azure-k8s-gitops-delivery-poc
+    targetRevision: HEAD
+    path: helm/app-service
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: app
+  syncPolicy:
+    automated:
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=true
